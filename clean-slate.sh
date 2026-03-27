@@ -17,14 +17,25 @@
 
 set -euo pipefail
 
-if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  echo "Error: this script must be run inside a git repository."
+# Resolve the directory containing this script, even when invoked via a
+# relative path, absolute path, or symlink.
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+while [[ -h "$SCRIPT_SOURCE" ]]; do
+  SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+  SCRIPT_SOURCE="$(readlink "$SCRIPT_SOURCE")"
+  [[ "$SCRIPT_SOURCE" != /* ]] && SCRIPT_SOURCE="$SCRIPT_DIR/$SCRIPT_SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+
+# Resolve the git repository by the script location (not caller CWD) so the
+# script consistently resets the intended repository.
+if ! REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null)"; then
+  echo "Error: could not find a git repository for script path: $SCRIPT_DIR"
   exit 1
 fi
 
 # Always run against the repository root so behavior is consistent no matter
 # where the script is invoked from.
-REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 echo "==> Determining default branch from origin/HEAD"
