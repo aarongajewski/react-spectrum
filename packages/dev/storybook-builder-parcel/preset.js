@@ -1,7 +1,101 @@
 const { Parcel } = require("@parcel/core");
 const path = require("path");
+const net = require("net");
 const { createProxyMiddleware } = require("http-proxy-middleware");
 const fs = require("fs");
+
+const PARCEL_PREVIEW_PORT = 3000;
+// Bind Parcel and the proxy to IPv4 loopback so readiness checks and HPM agree on Windows.
+const PARCEL_PREVIEW_HOST = "127.0.0.1";
+const PARCEL_PREVIEW_URL = `http://${PARCEL_PREVIEW_HOST}:${PARCEL_PREVIEW_PORT}/`;
+
+/**
+ * Only these requests should hit the Parcel dev server. Everything else must call `next()` so
+ * Polka can serve Storybook (manager, /index.json, static dirs, etc.) without waiting on the first
+ * Parcel build — otherwise unrelated URLs still match our global middleware and hang until
+ * `buildSuccess`.
+ */
+function shouldProxyToParcel(req) {
+  /** @type {string} */
+  let p = (req.url || "").split("?")[0];
+  if (p === "/" || p === "/index.html") {
+    return false;
+  }
+  if (p === "/index.json" || p === "/project.json") {
+    return false;
+  }
+  if (p.startsWith("/sb-")) {
+    return false;
+  }
+  if (p.startsWith("/iframe.html")) {
+    return true;
+  }
+  if (p === "/preview.js") {
+    return true;
+  }
+  if (p.startsWith("/__parcel")) {
+    return true;
+  }
+  let ext = path.extname(p).toLowerCase();
+  return [
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".css",
+    ".map",
+    ".wasm",
+    ".json",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+    ".avif",
+  ].includes(ext);
+}
+
+const IFRAME_BUILD_WAIT_MS = 4000;
+
+/**
+ * Parcel's dev server starts asynchronously after watch(). Storybook may load the iframe
+ * immediately, which proxies here before anything is listening → ECONNREFUSED and a blank canvas.
+ * Wait until something accepts TCP connections on the Parcel port.
+ */
+function waitForParcelDevServer(port, timeoutMs = 300000) {
+  const deadline = Date.now() + timeoutMs;
+
+  return new Promise((resolve, reject) => {
+    const tryConnect = () => {
+      let socket = net.connect({ port, host: PARCEL_PREVIEW_HOST }, () => {
+        socket.end();
+        resolve();
+      });
+      socket.on("error", () => {
+        socket.destroy();
+        if (Date.now() >= deadline) {
+          reject(
+            new Error(
+              `Parcel dev server did not start on port ${port} within ${timeoutMs}ms. ` +
+                `Free that port (netstat) or stop other apps using it, then retry.`
+            )
+          );
+        } else {
+          setTimeout(tryConnect, 100);
+        }
+      });
+    };
+    console.info(
+      `[storybook-builder-parcel] Parcel preview not on ${port} yet; waiting (first build can take several minutes)...`
+    );
+    tryConnect();
+  });
+}
 
 const { generateIframeModern } = require("./gen-iframe-modern.js");
 const { generatePreviewModern } = require("./gen-preview-modern.js");
@@ -10,14 +104,42 @@ const generatedEntries = path.join(__dirname, "generated-entries");
 
 exports.start = async function ({ options, router }) {
   let parcel = await createParcel(options, true);
+  // Set after parcel.watch(). Storybook listens on 9003 only after start() returns; do not await Parcel before then.
+  let parcelListeningPromise;
 
   router.use(async (req, res, next) => {
-    if (req.url === "/" || req.url === "/index.html") {
+    if (!shouldProxyToParcel(req)) {
       return next();
     }
 
+    let pathOnly = (req.url || "").split("?")[0];
+    try {
+      if (pathOnly.startsWith("/iframe.html")) {
+        await Promise.race([
+          parcelListeningPromise,
+          new Promise((_, reject) => {
+            setTimeout(() => reject(new Error("STILL_BUILDING")), IFRAME_BUILD_WAIT_MS);
+          }),
+        ]);
+      } else {
+        await parcelListeningPromise;
+      }
+    } catch (err) {
+      if (err && err.message === "STILL_BUILDING" && pathOnly.startsWith("/iframe.html")) {
+        res.writeHead(200, {"Content-Type": "text/html; charset=utf-8"});
+        res.end(
+          "<!DOCTYPE html><html><head><meta http-equiv=\"refresh\" content=\"2\">" +
+            "<title>Building preview</title></head><body>" +
+            "<p>Compiling Storybook preview… The first run in this repo can take several minutes.</p>" +
+            "<p>This page will refresh automatically.</p></body></html>"
+        );
+        return;
+      }
+      return next(err);
+    }
+
     let proxy = createProxyMiddleware({
-      target: "http://localhost:3000/",
+      target: PARCEL_PREVIEW_URL,
       selfHandleResponse: true,
       logLevel: "warn",
       onProxyRes(proxyRes, req, res) {
@@ -48,6 +170,7 @@ exports.start = async function ({ options, router }) {
   });
 
   let subscription = await parcel.watch();
+  parcelListeningPromise = waitForParcelDevServer(PARCEL_PREVIEW_PORT);
   process.on("SIGINT", async () => {
     await subscription.unsubscribe();
     process.exit();
@@ -88,7 +211,8 @@ async function createParcel(options, isDev = false) {
     mode: isDev ? "development" : "production",
     serveOptions: isDev
       ? {
-          port: 3000,
+          port: PARCEL_PREVIEW_PORT,
+          host: PARCEL_PREVIEW_HOST,
         }
       : null,
     hmrOptions: isDev

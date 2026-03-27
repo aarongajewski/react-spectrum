@@ -23,7 +23,16 @@ function ProviderUpdater(props) {
   let colorScheme = themeValue && themeValue.replace(/est$/, '');
   useEffect(() => {
     let channel = addons.getChannel();
+    let handshakeDone = false;
+    let fallbackId = window.setTimeout(() => {
+      if (!handshakeDone) {
+        setStoryReady(true);
+      }
+    }, 300);
+
     let providerUpdate = (event) => {
+      handshakeDone = true;
+      window.clearTimeout(fallbackId);
       setLocale(event.locale);
       setTheme(event.theme === 'Auto' ? undefined : event.theme);
       setScale(event.scale === 'Auto' ? undefined : event.scale);
@@ -34,6 +43,7 @@ function ProviderUpdater(props) {
     channel.on('provider/updated', providerUpdate);
     channel.emit('rsp/ready-for-update');
     return () => {
+      window.clearTimeout(fallbackId);
       channel.removeListener('provider/updated', providerUpdate);
     };
   }, []);
