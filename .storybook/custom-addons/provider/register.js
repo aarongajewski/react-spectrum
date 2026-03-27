@@ -1,6 +1,6 @@
 import {addons, types} from 'storybook/manager-api';
 import {locales} from '../../constants';
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 
 
 let THEMES = [
@@ -40,6 +40,8 @@ function ProviderFieldSetter({api}) {
     scale: scaleParam,
     express: expressParam === 'true'
   });
+  let valuesRef = useRef(values);
+  valuesRef.current = values;
   let channel = addons.getChannel();
   let onLocaleChange = (e) => {
     let newValue = e.target.value || undefined;
@@ -74,14 +76,16 @@ function ProviderFieldSetter({api}) {
     });
   };
   useEffect(() => {
+    let ch = addons.getChannel();
     let storySwapped = () => {
-      channel.emit('provider/updated', values);
+      ch.emit('provider/updated', valuesRef.current);
     };
-    channel.on('rsp/ready-for-update', storySwapped);
+    ch.on('rsp/ready-for-update', storySwapped);
+    ch.emit('provider/updated', valuesRef.current);
     return () => {
-      channel.removeListener('rsp/ready-for-update', storySwapped);
+      ch.removeListener('rsp/ready-for-update', storySwapped);
     };
-  });
+  }, []);
 
   useEffect(() => {
     api.setQueryParams({
